@@ -1,10 +1,17 @@
 import HADevice from './base'
 import { Device as Thinq2Device } from '../thinq2/device'
-import { type Connection } from '../homeassistant'
+import { type Connection, type DeviceDiscovery } from '../homeassistant'
 import { type Metadata } from '../thinq'
 import { allowExtendedType } from '@/util/casting'
 import AABBDevice from './aabb_device'
 import { Enum } from '@/util/enum'
+import {
+    Program,
+    programComponents,
+    publishProgramValues,
+    type CourseSpec,
+    type ProgramField,
+} from './washtower_program'
 
 // Washer half of the LG WashTower (ThinQ2 deviceType 221, model F3S1CWK__); the dryer half is
 // W3S1CVK2EVS_D_US. Plain AABB framing under class 0x33:
@@ -71,7 +78,8 @@ const COURSE_DOWNLOADED = 0xff
 // Commands are F0 E5 00 02 01 FF <n> followed by n key/value pairs, the form the ThinQ cloud's vtCtrl
 // takes on the wire (captured while bridged). The washer answers with an E6 frame carrying one return
 // code per key, then its state block. Seen on the real washer: 0x11 a setting taken, 0x00 the control
-// taken, 0x0c a setting the course does not have, 0x14 a start refused, 0x03 while off.
+// taken, 0x0c a setting the course does not have, 0x14 a start refused, 0x03 while off. A start that
+// also carries a setting the course does not have is refused, so only the course's own settings are sent.
 const CMD_PREFIX = [0xf0, 0xe5, 0x00, 0x02, 0x01, 0xff]
 const KEY_POWER = 0x02
 const KEY_CONTROL = 0x03
@@ -83,6 +91,7 @@ const KEY_SPIN = 0x21
 const KEY_PRE_WASH = 0x34
 const KEY_TURBO_WASH = 0x35
 const KEY_STEAM = 0x3e
+const CONTROL_START = 0x01
 const CONTROL_PAUSE = 0x02
 const RESPONSE_TYPE = 0xe6
 const RESULT_OK = [0x00, 0x11]
@@ -173,7 +182,127 @@ const SIGNAL = Enum.of({
     High: 0x04,
 })
 
+// ---- remote program ------------------------------------------------------------------------------
+// Labels, not bare numbers (Home Assistant templates turn '+1' into 1) and not 'None' (read as unknown).
+const EXTRA_RINSE = ['Normal', '+1 rinse', '+2 rinses', '+3 rinses']
+const ALL_TEMPS = ['Cold', 'Cool', 'Warm', 'Very Warm', 'Hot']
+const ALL_SOIL = ['Light', 'Light-Normal', 'Normal', 'Normal-Heavy', 'Heavy']
+const SPIN_UP = ['Low', 'Medium', 'Medium High', 'High']
+const SPIN_ALL = ['No Spin', ...SPIN_UP]
+
+type Switches = Partial<Record<'turbo_wash' | 'steam' | 'pre_wash', boolean>>
+
+function course(
+    temp: [string[], string] | null,
+    spin: [string[], string],
+    soil: [string[], string] | null,
+    rinse: string[],
+    switches: Switches,
+    locked: Switches = {},
+): CourseSpec {
+    return {
+        selects: {
+            temp: temp ? { options: temp[0], default: temp[1] } : { options: [], default: '' },
+            spin: { options: spin[0], default: spin[1] },
+            soil: soil ? { options: soil[0], default: soil[1] } : { options: [], default: '' },
+            extra_rinse: { options: rinse, default: 'Normal' },
+        },
+        switches: switches as Record<string, boolean>,
+        locked: locked as Record<string, boolean>,
+    }
+}
+
+// Per course: what the panel lets you change, from walking every course's buttons on the real washer;
+// defaults from the modelJSON. Turning Steam on clears temperature and soil (see PROGRAM_RULES).
+const PROGRAM_COURSES: Record<string, CourseSpec> = {
+    Normal: course(
+        [ALL_TEMPS, 'Warm'],
+        [SPIN_UP, 'Medium High'],
+        [ALL_SOIL, 'Normal'],
+        EXTRA_RINSE,
+        { steam: false, pre_wash: false },
+        { turbo_wash: true },
+    ),
+    'Heavy Duty': course(
+        [ALL_TEMPS, 'Warm'],
+        [SPIN_UP, 'High'],
+        [ALL_SOIL, 'Heavy'],
+        EXTRA_RINSE,
+        { steam: false, pre_wash: false },
+        { turbo_wash: true },
+    ),
+    Bedding: course(
+        [ALL_TEMPS.slice(0, 4), 'Warm'],
+        [SPIN_ALL.slice(0, 3), 'Medium'],
+        [ALL_SOIL, 'Normal'],
+        EXTRA_RINSE,
+        { turbo_wash: false, steam: false, pre_wash: false },
+    ),
+    'Speed Wash': course([ALL_TEMPS.slice(0, 4), 'Very Warm'], [SPIN_ALL, 'High'], [ALL_SOIL, 'Light'], EXTRA_RINSE, {
+        turbo_wash: false,
+    }),
+    Delicates: course(
+        [ALL_TEMPS.slice(0, 3), 'Cool'],
+        [SPIN_ALL.slice(0, 3), 'Medium'],
+        [ALL_SOIL, 'Normal'],
+        EXTRA_RINSE,
+        { pre_wash: false },
+    ),
+    Sanitary: course([['Hot'], 'Hot'], [SPIN_ALL, 'Medium High'], [ALL_SOIL, 'Normal'], EXTRA_RINSE.slice(0, 3), {
+        turbo_wash: false,
+        steam: false,
+        pre_wash: false,
+    }),
+    'Tub Clean': course(null, [['Medium'], 'Medium'], null, ['Normal'], {}, { steam: true }),
+    'Spin Only': course(null, [['Medium High'], 'Medium High'], null, ['Normal'], {}),
+    // the Downloaded dial position runs whatever course was downloaded into it (Rinse + Spin on the
+    // test washer); only its spin can be changed
+    Downloaded: { selects: { spin: { options: SPIN_ALL, default: 'Medium High' } }, switches: {} },
+}
+
+const PROGRAM_RULES = [{ field: 'steam', value: 'ON', clears: ['temp', 'soil'] }]
+
+const PROGRAM_FIELDS: ProgramField[] = [
+    { key: 'course', name: 'course', icon: 'mdi:tshirt-crew', kind: 'select' },
+    { key: 'temp', name: 'temperature', icon: 'mdi:thermometer', kind: 'select' },
+    { key: 'spin', name: 'spin', icon: 'mdi:rotate-right', kind: 'select' },
+    { key: 'soil', name: 'soil level', icon: 'mdi:liquid-spot', kind: 'select' },
+    { key: 'extra_rinse', name: 'extra rinse', icon: 'mdi:water-plus', kind: 'select' },
+    { key: 'turbo_wash', name: 'TurboWash', icon: 'mdi:fast-forward', kind: 'switch' },
+    { key: 'steam', name: 'Steam', icon: 'mdi:kettle-steam', kind: 'switch' },
+    { key: 'pre_wash', name: 'Pre-wash', icon: 'mdi:water-sync', kind: 'switch' },
+]
+
+export function startCommand(values: Record<string, string>): Buffer {
+    const pairs: [number, number][] = []
+    if (values.course === 'Downloaded') {
+        pairs.push([KEY_COURSE, COURSE_DOWNLOADED])
+        const spin = SPIN.unmap(values.spin)
+        if (spin !== undefined) pairs.push([KEY_SPIN, spin])
+    } else {
+        pairs.push([KEY_COURSE, COURSE.unmap(values.course) ?? 0])
+        // settings the course does not have are left out, see above
+        const temp = TEMP.unmap(values.temp)
+        if (temp !== undefined) pairs.push([KEY_TEMP, temp])
+        const spin = SPIN.unmap(values.spin)
+        if (spin !== undefined) pairs.push([KEY_SPIN, spin])
+        const soil = SOIL.unmap(values.soil)
+        if (soil !== undefined) pairs.push([KEY_SOIL, soil])
+        pairs.push(
+            [KEY_RINSE, EXTRA_RINSE_NONE + Math.max(0, EXTRA_RINSE.indexOf(values.extra_rinse))],
+            [KEY_STEAM, values.steam === 'ON' ? 1 : 0],
+            [KEY_PRE_WASH, values.pre_wash === 'ON' ? 1 : 0],
+            [KEY_TURBO_WASH, values.turbo_wash === 'ON' ? 1 : 0],
+        )
+    }
+    return controlCommand([...pairs, [KEY_CONTROL, CONTROL_START]])
+}
+
 export default class Device extends AABBDevice {
+    program = new Program(PROGRAM_COURSES, PROGRAM_FIELDS, PROGRAM_RULES)
+    private baseConfig?: DeviceDiscovery
+    private programOptions: string | undefined
+
     constructor(HA: Connection, thinq: Thinq2Device, meta: Metadata) {
         super(HA, thinq, true)
         this.setConfig(
@@ -351,53 +480,56 @@ export default class Device extends AABBDevice {
                         icon: 'mdi:counter',
                         entity_category: 'diagnostic',
                     },
-                    pause: {
-                        platform: 'button',
-                        unique_id: '$deviceid-pause',
-                        command_topic: '$this/pause/set',
-                        payload_press: 'PRESS',
-                        name: 'Pause',
-                        icon: 'mdi:pause',
-                        availability_mode: 'all',
-                        availability: [
-                            { topic: '$this/availability' },
-                            { topic: '$this/power', payload_available: 'ON', payload_not_available: 'OFF' },
-                        ],
-                    },
-                    power_off: {
-                        platform: 'button',
-                        unique_id: '$deviceid-power_off',
-                        command_topic: '$this/power_off/set',
-                        payload_press: 'PRESS',
-                        name: 'Power off',
-                        icon: 'mdi:power',
-                        availability_mode: 'all',
-                        availability: [
-                            { topic: '$this/availability' },
-                            { topic: '$this/power', payload_available: 'ON', payload_not_available: 'OFF' },
-                        ],
-                    },
-                    command_result: {
-                        platform: 'sensor',
-                        unique_id: '$deviceid-command_result',
-                        state_topic: '$this/command_result',
-                        name: 'Last command',
-                        icon: 'mdi:console-line',
-                        entity_category: 'diagnostic',
-                    },
                 },
             }),
         )
     }
 
+    // Captures the discovery config so the program entities can be added and republished with it.
+    setConfig(config: DeviceDiscovery) {
+        this.baseConfig = config
+        this.publishProgram()
+    }
+
+    // The program selects only offer what the current course allows, so their discovery config is
+    // republished whenever those options change.
+    private publishProgramConfig() {
+        if (!this.baseConfig) return
+        this.programOptions = this.program.optionsKey()
+        super.setConfig({
+            ...this.baseConfig,
+            components: { ...this.baseConfig.components, ...programComponents(this.program) },
+        })
+    }
+
+    private publishProgram() {
+        if (!this.baseConfig) return
+        if (this.program.optionsKey() !== this.programOptions) this.publishProgramConfig()
+        publishProgramValues(this.program, (prop, value) => this.publishProperty(prop, value))
+    }
+
     setProperty(prop: string, value: string) {
-        if (prop === 'pause' && value === 'PRESS') {
+        if (prop.startsWith('set_')) {
+            const field = prop.slice('set_'.length)
+            if (this.program.set(field, value)) this.publishProgram()
+            // a value the course does not allow: put the select back
+            else this.HA.publishProperty(this.id, prop, this.program.values[field] || '—')
+        } else if (prop === 'run_programme' && value === 'PRESS') {
+            this.publishProperty('command_result', `Start sent: ${this.programSummary()}`)
+            this.send(startCommand(this.program.values))
+            this.program.edited = false
+        } else if (prop === 'pause' && value === 'PRESS') {
             this.publishProperty('command_result', 'Pause sent')
             this.send(controlCommand([[KEY_CONTROL, CONTROL_PAUSE]]))
         } else if (prop === 'power_off' && value === 'PRESS') {
             this.publishProperty('command_result', 'Power off sent')
             this.send(controlCommand([[KEY_POWER, 0x00]]))
         }
+    }
+
+    private programSummary() {
+        const v = this.program.values
+        return [v.course, v.temp, v.spin, v.soil].filter((x) => x).join(' · ')
     }
 
     processAABB(buf: Buffer) {
@@ -456,6 +588,21 @@ export default class Device extends AABBDevice {
         this.publishProperty('signal', SIGNAL.map(rec[SIGNAL_OFFSET]))
         this.publishProperty('load_level', rec[LOAD_LEVEL_OFFSET])
         this.publishProperty('tub_clean_count', rec[TCL_COUNT_OFFSET])
+
+        if (isOff) this.program.deviceOff()
+        if (!isOff) {
+            const changed = this.program.followDevice({
+                course: course === COURSE_DOWNLOADED ? 'Downloaded' : COURSE.map(course),
+                temp: TEMP.map(rec[TEMP_OFFSET]),
+                spin: SPIN.map(rec[SPIN_OFFSET]),
+                soil: SOIL.map(rec[SOIL_OFFSET]),
+                extra_rinse: EXTRA_RINSE[extraRinse - EXTRA_RINSE_NONE],
+                turbo_wash: (rec[OPT1_OFFSET] & OPT1_TURBO_WASH) !== 0 ? 'ON' : 'OFF',
+                steam: (rec[OPT2_OFFSET] & OPT2_STEAM) !== 0 ? 'ON' : 'OFF',
+                pre_wash: (rec[OPT1_OFFSET] & OPT1_PRE_WASH) !== 0 ? 'ON' : 'OFF',
+            })
+            if (changed) this.publishProgram()
+        }
 
         // Keep completion latched through the automatic power-off that follows End; any other
         // non-Off state clears it.

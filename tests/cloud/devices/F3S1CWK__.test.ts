@@ -324,8 +324,9 @@ describe('F3S1CWK__', () => {
             'AA2434EB001C01000100010000000000040000000028020000000000006900000000F6BB',
         ]) {
             const { ha, thinq } = makeDevice()
+            const before = { ...ha.devices[DEVICE_ID]?.properties }
             thinq.emit('data', buf(junk))
-            assert.deepEqual(ha.devices[DEVICE_ID].properties, {})
+            assert.deepEqual({ ...ha.devices[DEVICE_ID]?.properties }, before)
         }
     })
 
