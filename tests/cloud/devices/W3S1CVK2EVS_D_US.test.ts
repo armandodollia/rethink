@@ -289,8 +289,9 @@ describe('W3S1CVK2EVS_D_US', () => {
             'AA09347200C90077BB',
         ]) {
             const { ha, thinq } = makeDevice()
+            const before = { ...ha.devices[DEVICE_ID]?.properties }
             thinq.emit('data', buf(junk))
-            assert.deepEqual(ha.devices[DEVICE_ID].properties, {})
+            assert.deepEqual({ ...ha.devices[DEVICE_ID]?.properties }, before)
         }
     })
 })

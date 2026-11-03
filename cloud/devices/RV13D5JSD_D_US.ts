@@ -60,7 +60,7 @@ const STATUS = Enum.of({
 
 // Captured by starting at Normal, walking the physical selector counter-clockwise through every
 // position, returning to Normal, then powering off. Time Dry is entered from its panel button.
-const COURSE = Enum.of({
+export const COURSE = Enum.of({
     'Heavy Duty': 0x01,
     Towels: 0x02,
     Normal: 0x03,
@@ -78,7 +78,7 @@ const COURSE = Enum.of({
     'Steam Sanitary': 0x16,
 })
 
-const DRY_LEVEL = Enum.of({
+export const DRY_LEVEL = Enum.of({
     Damp: 1,
     Less: 2,
     Normal: 3,
@@ -86,7 +86,7 @@ const DRY_LEVEL = Enum.of({
     Very: 5,
 })
 
-const TEMP = Enum.of({
+export const TEMP = Enum.of({
     'Ultra Low': 1,
     Low: 2,
     Medium: 3,
