@@ -12,7 +12,8 @@ import RV13D5JSD_D_US from './RV13D5JSD_D_US'
 // - FLAGS (rec[15]) bit 0x01 is Control Lock, and OPT2 (rec[16]) bit 0x01 is Remote Start. The panel
 //   also sets the latter on its own for the length of a cycle, same as the ThinQ Remote indicator.
 // - This panel has no Damp Dry Signal option, so that entity is dropped.
-// - No status request or power-off command has been captured for this model, so none is sent.
+// - No status request has been captured for this model, so none is sent. The family's F0 24 power-off
+//   (01) and pause (04) both worked on the real dryer.
 // - FLAGS bit 0x40 follows the drum light (Wrinkle Care long-press), not the run state; not exposed.
 // - rec[18:20] is the energy used by the current cycle in Wh, restarting from 0 with each cycle. Two
 //   20-minute Time Dry runs ended on 68 and 69, and the ThinQ app's energy monitor showed 137 Wh for the day.
@@ -28,6 +29,7 @@ const OPT2_REMOTE_START = 0x01
 const ENERGY_OFFSET = 18
 
 type SensorInfo = ComponentInfo & { state_topic: string; icon: string; [key: string]: unknown }
+type ButtonInfo = ComponentInfo & { command_topic: string; icon: string; [key: string]: unknown }
 
 export default class Device extends RV13D5JSD_D_US {
     protected classByte = CLASS_BYTE
@@ -38,8 +40,16 @@ export default class Device extends RV13D5JSD_D_US {
     // override means Home Assistant never sees the RV13D5JSD-only entities.
     setConfig(config: DeviceDiscovery) {
         const components = { ...config.components }
-        delete components.power_off
         delete components.damp_dry_signal
+        components.pause = allowExtendedType<ComponentInfo, ButtonInfo>({
+            platform: 'button',
+            unique_id: '$deviceid-pause',
+            command_topic: '$this/pause/set',
+            payload_press: 'PRESS',
+            name: 'Pause',
+            icon: 'mdi:pause',
+            availability: [{ topic: '$this/power', payload_available: 'ON', payload_not_available: 'OFF' }],
+        })
         components.remote_start = allowExtendedType<ComponentInfo, SensorInfo>({
             platform: 'binary_sensor',
             unique_id: '$deviceid-remote_start',
@@ -67,7 +77,10 @@ export default class Device extends RV13D5JSD_D_US {
         super.setConfig({ ...config, components })
     }
 
-    setProperty(prop: string, mqttValue: string) {}
+    setProperty(prop: string, mqttValue: string) {
+        if (prop === 'pause' && mqttValue === 'PRESS') this.send(Buffer.from('F024040100', 'hex'))
+        else super.setProperty(prop, mqttValue)
+    }
 
     publishProperty(prop: string, value: string | number | undefined) {
         if (prop === 'damp_dry_signal') return

@@ -67,6 +67,42 @@ const STATE_OFF = 0x00
 const STATE_END = 0x10
 const COURSE_DOWNLOADED = 0xff
 
+// ---- commands ------------------------------------------------------------------------------------
+// Commands are F0 E5 00 02 01 FF <n> followed by n key/value pairs, the form the ThinQ cloud's vtCtrl
+// takes on the wire (captured while bridged). The washer answers with an E6 frame carrying one return
+// code per key, then its state block. Seen on the real washer: 0x11 a setting taken, 0x00 the control
+// taken, 0x0c a setting the course does not have, 0x14 a start refused, 0x03 while off.
+const CMD_PREFIX = [0xf0, 0xe5, 0x00, 0x02, 0x01, 0xff]
+const KEY_POWER = 0x02
+const KEY_CONTROL = 0x03
+const KEY_COURSE = 0x0a
+const KEY_SOIL = 0x1e
+const KEY_TEMP = 0x1f
+const KEY_RINSE = 0x20
+const KEY_SPIN = 0x21
+const KEY_PRE_WASH = 0x34
+const KEY_TURBO_WASH = 0x35
+const KEY_STEAM = 0x3e
+const CONTROL_PAUSE = 0x02
+const RESPONSE_TYPE = 0xe6
+const RESULT_OK = [0x00, 0x11]
+const KEY_NAMES: Record<number, string> = {
+    [KEY_POWER]: 'power',
+    [KEY_CONTROL]: 'start/pause',
+    [KEY_COURSE]: 'course',
+    [KEY_SOIL]: 'soil',
+    [KEY_TEMP]: 'temperature',
+    [KEY_RINSE]: 'rinse',
+    [KEY_SPIN]: 'spin',
+    [KEY_PRE_WASH]: 'pre-wash',
+    [KEY_TURBO_WASH]: 'TurboWash',
+    [KEY_STEAM]: 'steam',
+}
+
+export function controlCommand(pairs: [number, number][]): Buffer {
+    return Buffer.from([...CMD_PREFIX, pairs.length, ...pairs.flat()])
+}
+
 // Off, Standby, Paused, Starting, Rinsing, Spinning and End were seen on this washer. The remaining codes
 // are carried over from WTL_FXU_BDV_NA_01, which shares this record.
 const STATUS = Enum.of({
@@ -315,13 +351,71 @@ export default class Device extends AABBDevice {
                         icon: 'mdi:counter',
                         entity_category: 'diagnostic',
                     },
+                    pause: {
+                        platform: 'button',
+                        unique_id: '$deviceid-pause',
+                        command_topic: '$this/pause/set',
+                        payload_press: 'PRESS',
+                        name: 'Pause',
+                        icon: 'mdi:pause',
+                        availability_mode: 'all',
+                        availability: [
+                            { topic: '$this/availability' },
+                            { topic: '$this/power', payload_available: 'ON', payload_not_available: 'OFF' },
+                        ],
+                    },
+                    power_off: {
+                        platform: 'button',
+                        unique_id: '$deviceid-power_off',
+                        command_topic: '$this/power_off/set',
+                        payload_press: 'PRESS',
+                        name: 'Power off',
+                        icon: 'mdi:power',
+                        availability_mode: 'all',
+                        availability: [
+                            { topic: '$this/availability' },
+                            { topic: '$this/power', payload_available: 'ON', payload_not_available: 'OFF' },
+                        ],
+                    },
+                    command_result: {
+                        platform: 'sensor',
+                        unique_id: '$deviceid-command_result',
+                        state_topic: '$this/command_result',
+                        name: 'Last command',
+                        icon: 'mdi:console-line',
+                        entity_category: 'diagnostic',
+                    },
                 },
             }),
         )
     }
 
+    setProperty(prop: string, value: string) {
+        if (prop === 'pause' && value === 'PRESS') {
+            this.publishProperty('command_result', 'Pause sent')
+            this.send(controlCommand([[KEY_CONTROL, CONTROL_PAUSE]]))
+        } else if (prop === 'power_off' && value === 'PRESS') {
+            this.publishProperty('command_result', 'Power off sent')
+            this.send(controlCommand([[KEY_POWER, 0x00]]))
+        }
+    }
+
     processAABB(buf: Buffer) {
+        if (buf[0] === CLASS_BYTE && buf[1] === RESPONSE_TYPE) return this.processResponse(buf)
         this.processCommonStatus(buf, CLASS_BYTE, STATUS_LENGTH, this.processStatus)
+    }
+
+    // E6: 33 E6 00 02 01 FF <n>, then <key, return code> for each key of the command it answers.
+    private processResponse(buf: Buffer) {
+        const n = buf[6]
+        if (buf.length < 7 + 2 * n) return
+        const refused: string[] = []
+        for (let i = 0; i < n; i++) {
+            const key = buf[7 + 2 * i]
+            const code = buf[8 + 2 * i]
+            if (!RESULT_OK.includes(code)) refused.push(`${KEY_NAMES[key] ?? key} (${code})`)
+        }
+        this.publishProperty('command_result', refused.length ? `Refused: ${refused.join(', ')}` : 'Accepted')
     }
 
     private processStatus(status: Buffer) {

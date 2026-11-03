@@ -127,7 +127,8 @@ describe('W3S1CVK2EVS_D_US', () => {
     test('discovery drops the RV13D5JSD-only entities and adds remote start and control lock', () => {
         const { ha } = makeDevice()
         const components = ha.devices[DEVICE_ID].config!.components
-        assert.equal(components.power_off, undefined)
+        assert.ok(components.power_off)
+        assert.ok(components.pause)
         assert.equal(components.damp_dry_signal, undefined)
         assert.ok(components.remote_start)
         assert.ok(components.child_lock)
@@ -270,11 +271,16 @@ describe('W3S1CVK2EVS_D_US', () => {
         assert.equal(p.temp, 'Low')
     })
 
-    test('sends no commands of its own', () => {
+    test('sends no status request; pause and power off send the F0 24 commands', () => {
         const { thinq, dev } = makeDevice()
         dev.start()
-        dev.setProperty('power_off', 'PRESS')
         assert.equal(thinq.outbox.length, 0)
+        dev.setProperty('pause', 'PRESS')
+        dev.setProperty('power_off', 'PRESS')
+        assert.deepEqual(
+            thinq.outbox.map((b) => b.toString('hex')),
+            ['aa09f02404010099bb', 'aa09f0240101009cbb'],
+        )
     })
 
     test('RV13D5JSD frames and short remote-state frames are ignored', () => {

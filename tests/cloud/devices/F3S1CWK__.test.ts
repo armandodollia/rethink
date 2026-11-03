@@ -328,4 +328,37 @@ describe('F3S1CWK__', () => {
             assert.deepEqual(ha.devices[DEVICE_ID].properties, {})
         }
     })
+
+    test('pause and power off send their commands', () => {
+        const { thinq, dev } = makeDevice()
+        dev.setProperty('pause', 'PRESS')
+        dev.setProperty('power_off', 'PRESS')
+        assert.deepEqual(
+            thinq.outbox.map((b) => b.toString('hex').slice(4, -4)),
+            ['f0e5000201ff010302', 'f0e5000201ff010200'],
+        )
+    })
+
+    test('the washer answer is reported', () => {
+        const { ha, thinq } = makeDevice()
+        // the answer to a Heavy Duty start from the ThinQ cloud while the washer was off: every key refused
+        thinq.emit(
+            'data',
+            buf(
+                'aa4833e6000201ff090a031f0321031e0320033e033403350303140000000e00000000000000000000010000002a00000001900000000021040000000000000400000000000032bb',
+            ),
+        )
+        assert.equal(
+            ha.devices[DEVICE_ID].properties.command_result,
+            'Refused: course (3), temperature (3), spin (3), soil (3), rinse (3), steam (3), pre-wash (3), TurboWash (3), start/pause (20)',
+        )
+        // the answer to a course + spin + start while armed
+        thinq.emit(
+            'data',
+            buf(
+                'aa3c33e6000201ff030a11211103000000000e0f4e00000000000000000b000b00000000240190070000002104000000000000041000000000009fbb',
+            ),
+        )
+        assert.equal(ha.devices[DEVICE_ID].properties.command_result, 'Accepted')
+    })
 })
